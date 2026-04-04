@@ -1,0 +1,210 @@
+//@version=6
+strategy("⚡ SMA Liquidity Trap Strategy",
+         overlay           = true,
+         default_qty_type  = strategy.percent_of_equity,
+         default_qty_value = 10,
+         initial_capital   = 10000,
+         commission_type   = strategy.commission.percent,
+         commission_value  = 0.05,
+         slippage          = 1,
+         calc_on_every_tick = true,
+         process_orders_on_close = false)
+
+// ══════════════════════════════════════════════════════════════════════
+//  📊 SMA INPUTS — orijinal kod aynen korundu
+// ══════════════════════════════════════════════════════════════════════
+len    = input.int(9, minval=1, title="Length")
+src    = input(close, title="Source")
+offset = input.int(title="Offset", defval=0, minval=-500, maxval=500, display=display.none)
+out    = ta.sma(src, len)
+plot(out, color=color.blue, title="MA", offset=offset)
+
+GRP   = "Smoothing"
+TT_BB = "Only applies when 'SMA + Bollinger Bands' is selected. Determines the distance between the SMA and the bands."
+maTypeInput   = input.string("None", "Type", options=["None","SMA","SMA + Bollinger Bands","EMA","SMMA (RMA)","WMA","VWMA"], group=GRP, display=display.none)
+var isBB      = maTypeInput == "SMA + Bollinger Bands"
+maLengthInput = input.int(14, "Length", group=GRP, display=display.none, active=maTypeInput != "None")
+bbMultInput   = input.float(2.0, "BB StdDev", minval=0.001, maxval=50, step=0.5, tooltip=TT_BB, group=GRP, display=display.none, active=isBB)
+var enableMA  = maTypeInput != "None"
+
+ma(source, length, MAtype) =>
+    switch MAtype
+        "SMA"                   => ta.sma(source, length)
+        "SMA + Bollinger Bands" => ta.sma(source, length)
+        "EMA"                   => ta.ema(source, length)
+        "SMMA (RMA)"            => ta.rma(source, length)
+        "WMA"                   => ta.wma(source, length)
+        "VWMA"                  => ta.vwma(source, length)
+
+smoothingMA    = enableMA ? ma(out, maLengthInput, maTypeInput) : na
+smoothingStDev = isBB ? ta.stdev(out, maLengthInput) * bbMultInput : na
+plot(smoothingMA, "SMA-based MA", color=color.yellow, display=enableMA ? display.all : display.none, editable=enableMA)
+bbUpperBand = plot(smoothingMA + smoothingStDev, title="Upper Bollinger Band", color=color.green, display=isBB ? display.all : display.none, editable=isBB)
+bbLowerBand = plot(smoothingMA - smoothingStDev, title="Lower Bollinger Band", color=color.green, display=isBB ? display.all : display.none, editable=isBB)
+fill(bbUpperBand, bbLowerBand, color=isBB ? color.new(color.green, 90) : na, title="Bollinger Bands Background Fill", display=isBB ? display.all : display.none, editable=isBB)
+
+// ══════════════════════════════════════════════════════════════════════
+//  📊 STRATEJİ INPUTS
+// ══════════════════════════════════════════════════════════════════════
+i_sweepMin    = input.float(0.80, "Min Sweep (%)", step=0.05, minval=0.1, maxval=5.0,
+                 group="📊 Strateji Parametreleri",
+                 tooltip="Yeni mumun trade open'ından minimum sweep uzaklığı")
+i_sweepMax    = input.float(1.50, "Max Sweep (%)", step=0.05, minval=0.1, maxval=5.0,
+                 group="📊 Strateji Parametreleri",
+                 tooltip="Bu değeri aşan sweep setup'ı iptal eder")
+i_reversalPct = input.float(0.50, "Reversal (%)", step=0.05, minval=0.1, maxval=5.0,
+                 group="📊 Strateji Parametreleri",
+                 tooltip="Sweep sonrası ters yönde gereken hareket")
+i_signalWindowMin = input.float(0.0, "Sinyal Zaman Limiti (dk)", step=0.5, minval=0.0, maxval=240.0,
+                 group="📊 Strateji Parametreleri",
+                 tooltip="0 = kapalı. Mum açılışından sonra bu süre içinde sweep+reversal tamamlanmazsa setup iptal olur")
+i_minRefBodyPct = input.float(1.50, "Referans Mum Min Gövde (%)", step=0.1, minval=0.0, maxval=20.0,
+                 group="📊 Strateji Parametreleri",
+                 tooltip="SMA üst/alt referans mumunun (bir önceki mum) gövdesi en az bu % kadar olmalı. Doji/cılız mumlar filtrelenir")
+i_showLabels  = input.bool(true, "Sinyal Etiketleri", group="🎨 Görsel")
+i_showBG      = input.bool(true, "Arkaplan Renkleri", group="🎨 Görsel")
+
+// ══════════════════════════════════════════════════════════════════════
+//  🎯 SİNYAL MANTIĞI (İNTRABAR SIRALI AKIŞ)
+//  Sweep önce oluşur, sonra reversal olursa sinyal gelir.
+//  Böylece wick sırası ters olduğunda yanlış yön sinyal üretilmez.
+//  Yeni filtre: Referans mum (1 önceki) renk + SMA üst/alt kapanış + min gövde(%)
+//  Yeni filtre: Mum açılışından sonra zaman limiti (dk)
+//  Yeni filtre: Sweep öncesi ters yöne kaçış olursa setup iptal
+// ══════════════════════════════════════════════════════════════════════
+bool prevGreen = close[1] > open[1]
+bool prevRed   = close[1] < open[1]
+bool prevCloseAboveSMA = close[1] > out[1]
+bool prevCloseBelowSMA = close[1] < out[1]
+bool openAboveSMA = open > out
+bool openBelowSMA = open < out
+float prevBodyPct = math.abs(close[1] - open[1]) / open[1] * 100.0
+bool prevBodyOk = prevBodyPct >= i_minRefBodyPct
+
+varip bool barLongSetup    = false
+varip bool barShortSetup   = false
+varip bool longSweepHit    = false
+varip bool shortSweepHit   = false
+varip float longPostSweepHigh = na
+varip float shortPostSweepLow = na
+varip bool barInvalidated  = false
+varip bool barSignalSent   = false
+
+if barstate.isnew
+    barLongSetup   := prevGreen and prevCloseAboveSMA and prevBodyOk and openAboveSMA
+    barShortSetup  := prevRed and prevCloseBelowSMA and prevBodyOk and openBelowSMA
+    longSweepHit   := false
+    shortSweepHit  := false
+    longPostSweepHigh := na
+    shortPostSweepLow := na
+    barInvalidated := false
+    barSignalSent  := false
+
+bool longSignal  = false
+bool shortSignal = false
+
+float elapsedMin = (timenow - time) / 60000.0
+// Zaman limiti sadece canlı mumda uygulanır; history/backtest barlarında sinyalleri kapatmaz
+bool windowExpired = i_signalWindowMin > 0 and barstate.isrealtime and elapsedMin > i_signalWindowMin
+
+if not barInvalidated and not barSignalSent
+    if windowExpired
+        barInvalidated := true
+    else
+        if barLongSetup
+            // LONG setup aktifken SMA teması olursa setup direkt iptal
+            if low <= out
+                barInvalidated := true
+            else
+                float longSweepPct = (open - low) / open * 100.0
+                // Yeni filtre: sweep'e girmeden fiyat yukarı kaçarsa LONG setup iptal
+                bool upBeforeSweep = (not longSweepHit) and longSweepPct < i_sweepMin and high > open
+                if upBeforeSweep
+                    barInvalidated := true
+                else if longSweepPct > i_sweepMax
+                    barInvalidated := true
+                else
+                    if (not longSweepHit) and longSweepPct >= i_sweepMin
+                        longSweepHit := true
+                        longPostSweepHigh := close
+                    if longSweepHit
+                        longPostSweepHigh := math.max(longPostSweepHigh, close)
+                        float longReversalPct = (longPostSweepHigh - open) / open * 100.0
+                        if longReversalPct >= i_reversalPct
+                            longSignal    := true
+                            barSignalSent := true
+        else if barShortSetup
+            // SHORT setup aktifken SMA teması olursa setup direkt iptal
+            if high >= out
+                barInvalidated := true
+            else
+                float shortSweepPct = (high - open) / open * 100.0
+                // Yeni filtre: sweep'e girmeden fiyat aşağı kaçarsa SHORT setup iptal
+                bool downBeforeSweep = (not shortSweepHit) and shortSweepPct < i_sweepMin and low < open
+                if downBeforeSweep
+                    barInvalidated := true
+                else if shortSweepPct > i_sweepMax
+                    barInvalidated := true
+                else
+                    if (not shortSweepHit) and shortSweepPct >= i_sweepMin
+                        shortSweepHit := true
+                        shortPostSweepLow := close
+                    if shortSweepHit
+                        shortPostSweepLow := math.min(shortPostSweepLow, close)
+                        float shortReversalPct = (open - shortPostSweepLow) / open * 100.0
+                        if shortReversalPct >= i_reversalPct
+                            shortSignal   := true
+                            barSignalSent := true
+
+// ══════════════════════════════════════════════════════════════════════
+//  📈 ORDER
+// ══════════════════════════════════════════════════════════════════════
+if longSignal
+    strategy.entry("Long",  strategy.long,  comment="SLT▲")
+if shortSignal
+    strategy.entry("Short", strategy.short, comment="SLT▼")
+
+// ══════════════════════════════════════════════════════════════════════
+//  🔔 ALERTS
+//  Tek alarm ile hem LONG hem SHORT webhook mesajı
+//  TradingView'de alert kurarken: "Any alert() function call" seç
+// ══════════════════════════════════════════════════════════════════════
+bool longAlertTrigger  = longSignal and barstate.isrealtime
+bool shortAlertTrigger = shortSignal and barstate.isrealtime
+
+alertcondition(longAlertTrigger,  "LONG",  "SMA LT — LONG SIGNAL")
+alertcondition(shortAlertTrigger, "SHORT", "SMA LT — SHORT SIGNAL")
+alertcondition(longAlertTrigger or shortAlertTrigger, "LONG/SHORT", "SMA LT — LONG or SHORT SIGNAL")
+
+if longAlertTrigger
+    alert('{"sinyal":"LONG","ticker":"' + syminfo.ticker + '"}', alert.freq_once_per_bar)
+if shortAlertTrigger
+    alert('{"sinyal":"SHORT","ticker":"' + syminfo.ticker + '"}', alert.freq_once_per_bar)
+
+// ══════════════════════════════════════════════════════════════════════
+//  🎨 ETİKETLER
+// ══════════════════════════════════════════════════════════════════════
+if i_showLabels
+    if longSignal
+        label.new(bar_index, low,
+                  "▲  L O N G\n" + str.tostring(close, "#.####"),
+                  style=label.style_label_up,
+                  color=color.new(color.lime, 5),
+                  textcolor=color.black,
+                  size=size.normal)
+    if shortSignal
+        label.new(bar_index, high,
+                  "▼  S H O R T\n" + str.tostring(close, "#.####"),
+                  style=label.style_label_down,
+                  color=color.new(color.red, 5),
+                  textcolor=color.white,
+                  size=size.normal)
+
+// ══════════════════════════════════════════════════════════════════════
+//  🎨 ARKAPLAN
+// ══════════════════════════════════════════════════════════════════════
+color _bgc = na
+if i_showBG
+    if (barLongSetup or barShortSetup) and not barInvalidated
+        _bgc := color.new(color.yellow, 87)
+bgcolor(_bgc)
